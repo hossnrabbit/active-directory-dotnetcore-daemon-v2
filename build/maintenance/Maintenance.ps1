@@ -117,11 +117,7 @@ function Get-PackageEvidence($Id, $Version) {
         try { $spec = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
         $assets = @($zip.Entries | Where-Object { $_.FullName -imatch '^(ref|lib)/(net8\.0|netstandard2\.[01])/[^/]+\.dll$' })
     } finally { $zip.Dispose() }
-    $field = {
-        param($path)
-        $node = $spec.SelectSingleNode("/*/*[local-name()='metadata']/$path")
-        if ($node) { $node.InnerText }
-    }
+    $field = { param($path) $spec.CreateNavigator().Evaluate("string(/*/*[local-name()='metadata']/$path)") }
     $repo = (& $field "*[local-name()='repository']/@url") -replace '^https://github\.com/', '' -replace '(\.git)?/?$', ''
     $commit = & $field "*[local-name()='repository']/@commit"
     $expected = if ($family) { $repo -ieq $Families[$family].repo } else { $repo -cmatch '^dotnet/[\w.-]+$' }
