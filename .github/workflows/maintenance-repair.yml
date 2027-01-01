@@ -1,0 +1,90 @@
+name: Maintenance repair
+# Builds and tests the candidate without credentials, then lets AI propose source edits from that evidence.
+on:
+  workflow_call:
+    inputs:
+      label:
+        type: string
+        required: true
+      round:
+        type: number
+        required: true
+    outputs:
+      needed:
+        value: ${{ jobs.diagnose.outputs.needed }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      needed: ${{ steps.diagnose.outputs.needed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-${{ inputs.label }}
+          path: ${{ runner.temp }}/maintenance
+      - if: inputs.round == 2
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: repair-${{ inputs.label }}-1
+          path: ${{ runner.temp }}/maintenance
+      - id: diagnose
+        run: ./build/maintenance/Run.ps1 diagnose
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: evidence-${{ inputs.label }}-${{ inputs.round }}
+          path: ${{ runner.temp }}/maintenance/evidence
+          if-no-files-found: error
+          retention-days: 14
+      # Kept when no repair is needed or the agents give no usable answer.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: repair-${{ inputs.label }}-${{ inputs.round }}
+          path: ${{ runner.temp }}/maintenance/repair.json
+          if-no-files-found: error
+          retention-days: 14
+
+  agents:
+    needs: diagnose
+    if: needs.diagnose.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      copilot-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: evidence-${{ inputs.label }}-${{ inputs.round }}
+          path: ${{ runner.temp }}/maintenance/evidence
+      - id: repair
+        continue-on-error: true
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: ./build/maintenance/Run.ps1 repair
+      - if: steps.repair.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: repair-${{ inputs.label }}-${{ inputs.round }}
+          path: ${{ runner.temp }}/maintenance/repair.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14

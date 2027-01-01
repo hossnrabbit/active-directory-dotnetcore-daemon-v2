@@ -1,116 +1,173 @@
 #requires -Version 7.2
-param([Parameter(Mandatory)][ValidateSet('plan','candidate','validate','build','prepare','recheck','publish')][string]$Mode)
+# Entry point for the maintenance workflows. Each mode is one workflow step.
+param([Parameter(Mandatory)][ValidateSet('detect', 'plan', 'diagnose', 'repair', 'validate', 'prepare', 'publish')][string]$Mode)
 . "$PSScriptRoot/Maintenance.ps1"
+. "$PSScriptRoot/Repair.ps1"
 
+$Work = Join-Path $env:RUNNER_TEMP 'maintenance'
+$null = New-Item -ItemType Directory -Force $Work
 function Output($Name, $Value) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "$Name=$Value" }
-function Summary($Text) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $Text }
-function Assert-Tree($Actual) {
-    if ($env:CANDIDATE_TREE -cnotmatch '^[a-f0-9]{40}$' -or $Actual -cne $env:CANDIDATE_TREE) {
-        throw 'Candidate did not reproduce the independently checked Git tree.'
-    }
-}
-function Check-Publication {
-    if (Test-Overlap $env:GITHUB_REPOSITORY $env:GITHUB_REF_NAME @($plan.edits.path)) {
-        Summary 'SKIP: a new overlapping PR exists.'
-        return $false
-    }
-    Assert-Base -Committed
-    return $true
+function Summary($Text) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $Text; Write-Host $Text }
+function Save($Name, $Value) { ConvertTo-Json -InputObject $Value -Depth 12 | Set-Content -LiteralPath (Join-Path $Work $Name) }
+function Load($Name) { Read-Json (Join-Path $Work $Name) }
+function Test-Publishable($Paths) {
+    $pr = Get-Overlap $env:GITHUB_REPOSITORY $env:GITHUB_REF_NAME $Paths
+    if ($pr) { Summary "SKIP: open PR #$pr already changes these files."; return $false }
+    $true
 }
 
-if ($Mode -eq 'plan') {
-    try { $plan = Get-LivePlan } catch { Summary "BLOCKED: evidence, trust or compatibility check failed."; throw }
-    Summary "Planner: **$($plan.state)** ($($plan.edits.Count) direct references needing change)."
-    Output state $plan.state
-    if ($plan.state -ceq 'ready') { Output plan (ConvertTo-Compact $plan) }
-    return
-}
-$plan = ConvertFrom-Json -AsHashtable -InputObject $env:PLAN_JSON
-$branch = "maintenance/dependencies-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
 switch ($Mode) {
-    candidate {
-        Output tree (Set-Candidate $plan)
+    detect {
+        Assert-Base
+        $inventory = @(Get-Inventory)
+        if (!$inventory.Count) { Summary 'SKIP: no MSAL or IdWeb package is used.'; Output state none; return }
+        $targets = Get-Targets $inventory
+        $inventory | ForEach-Object { "$($_.path) $($_.id) $($_.current) -> $($targets[$_.family].version)" } | Write-Host
+        if (!@(Get-Outdated $inventory $targets).Count) { Summary 'SKIP: every MSAL and IdWeb package is current.'; Output state current; return }
+        if (!(Test-Publishable @($inventory | ForEach-Object { $_.path }))) { Output state overlap; return }
+        Summary "Update available: $(@($targets.Keys | ForEach-Object { "$_ $($targets[$_].version)" }) -join ', ')."
+        Output state ready
+    }
+    plan {
+        Use-Sdk
+        $inventory = @(Get-Inventory)
+        $targets = Get-Targets $inventory ([int]$env:SKIP)
+        if (!@(Get-Outdated $inventory $targets).Count) { throw 'No newer verified release to try.' }
+        $base = Get-Audit
+        if ($base.problems.Count) { throw "The base does not restore:`n$($base.problems -join "`n")" }
+        $evidence = [ordered]@{}; $offers = @(); $rejected = @()
+        # The first proposal changes identity packages only. Later ones may add dependencies NuGet proved necessary.
+        foreach ($round in 1..3) {
+            $context = [ordered]@{ references = $inventory; targets = $targets; offers = $offers; rejected = $rejected }
+            $state = @{}
+            $plan = Request-DependencyPlan $context {
+                param($answer)
+                $state.reason = $answer['reason']
+                Resolve-Plan $inventory $targets $offers $answer
+            }
+            foreach ($key in @(Get-Changes $plan | ForEach-Object { "$($_.id)/$($_.to)" } | Sort-Object -Unique)) {
+                $id, $version = $key -split '/'
+                if (!$evidence.Contains($key)) { $evidence[$key] = Get-PackageEvidence $id $version }
+            }
+            $plan.base = Git rev-parse HEAD
+            $null = Set-Candidate $plan
+            $candidate = Get-Audit
+            Reset-Candidate
+            $worse = @(Compare-Audit $base $candidate)
+            if (!$worse.Count -and !$candidate.downgrades.Count -and !$candidate.problems.Count) {
+                $plan.targets = $targets; $plan.evidence = $evidence; $plan.reason = $state.reason
+                $plan.advisories = [ordered]@{ base = $base.findings.Count; candidate = $candidate.findings.Count }
+                Save plan.json $plan
+                Summary "Plan accepted in round ${round}: $(@(Get-Changes $plan).Count) references. Advisory findings: $($base.findings.Count) before, $($candidate.findings.Count) after, none new or worse."
+                Output ready true
+                return
+            }
+            $rejected = @($worse | ForEach-Object { "New or worse advisory. $(Format-Findings $_)" }) +
+                @($candidate.downgrades | ForEach-Object { "$($_.path) needs $($_.id) $($_.need) or later." }) + $candidate.problems
+            Summary "Round $round rejected:`n``````text`n$($rejected -join "`n")`n``````"
+            $known = @($offers | ForEach-Object { "$($_.path)|$($_.id)|$($_.to)" })
+            $fresh = @(Get-RequiredOffers $worse $candidate.downgrades | Where-Object { "$($_.path)|$($_.id)|$($_.to)" -cnotin $known })
+            if (!$fresh.Count) { break }
+            $replaced = @($fresh | ForEach-Object { "$($_.path)|$($_.id)" })
+            $offers = @($offers | Where-Object { "$($_.path)|$($_.id)" -cnotin $replaced }) + $fresh
+        }
+        throw 'BLOCKED: no proposal passed the restore and advisory checks.'
+    }
+    diagnose {
+        Use-Sdk
+        $plan = Load plan.json
+        $first = !(Test-Path (Join-Path $Work 'repair.json'))
+        if ($first) { Save repair.json ([ordered]@{ reason = ''; edits = @() }) }
+        $repair = Load repair.json
+        $before = Invoke-Checks
+        $docs = Get-ApiDocs
+        $null = Set-Candidate $plan $repair
+        $after = Invoke-Checks
+        $new = { param($kind) $old = @($before[$kind] | ForEach-Object { $_.key }); @($after[$kind] | Where-Object { $_.key -cnotin $old } | Select-Object -First 100) }
+        $report = [ordered]@{
+            errors = @(& $new errors); failedTests = @($after.failedTests); newWarnings = @(& $new warnings)
+            earlierEdits = @($repair.edits)
+        }
+        $null = New-Item -ItemType Directory -Force (Join-Path $Work 'evidence')
+        Save evidence/diagnostics.json $report
+        Save evidence/plan.json $plan
+        Write-ApiEvidence $docs (Get-ApiDocs) (Join-Path $Work 'evidence/api')
+        $failures = $report.errors.Count + $report.failedTests.Count
+        # Warnings are worth one look; only failures justify the repair attempt.
+        $needed = $failures -gt 0 -or ($first -and $report.newWarnings.Count -gt 0)
+        Summary "Diagnosis: $($report.errors.Count) new errors, $($report.failedTests.Count) failed tests, $($report.newWarnings.Count) new warnings, $($after.passedTests) tests passed. AI repair needed: $needed."
+        Output needed "$needed".ToLowerInvariant()
+    }
+    repair {
+        $agent = Join-Path $Work 'agent'
+        $null = New-Item -ItemType Directory -Force $agent
+        Copy-Item (Join-Path $Work 'evidence') $agent -Recurse
+        foreach ($path in Get-Sources) {
+            $to = Join-Path $agent 'source' $path
+            $null = New-Item -ItemType Directory -Force (Split-Path $to)
+            Copy-Item -LiteralPath $path $to
+        }
+        $repair = Request-Repair $agent
+        Save repair.json $repair
+        Summary "AI repair proposed $(@($repair.edits).Count) source edits."
     }
     validate {
-        $fresh = Get-LivePlan
-        if ($fresh.state -ceq 'overlap') { Summary 'SKIP: overlapping PR appeared.'; return }
-        if ((ConvertTo-Compact $fresh) -cne $env:PLAN_JSON) { throw 'Evidence/plan drift; dispatch again.' }
-        Assert-Tree (Set-Candidate $fresh)
-        Output build true
-    }
-    build {
-        Assert-Tree (Git write-tree)
-        Git diff --exit-code
-        if (Test-Path global.json) { throw 'Review SDK selection policy.' }
-        # Pin the SDK, not just the target framework; hosted images also contain newer SDKs.
-        & dotnet new globaljson --sdk-version 8.0.100 --roll-forward latestFeature
-        if ($LASTEXITCODE -or (& dotnet --version) -notmatch '^8\.0\.') { throw '.NET 8 SDK required.' }
-        foreach ($project in $Projects) {
-            & dotnet build $project --configuration Release --nologo '-p:WarningsAsErrors=NU1701'
-            if ($LASTEXITCODE) { throw "Candidate build failed: $project" }
+        Use-Sdk
+        $plan = Load plan.json
+        Assert-Evidence $plan
+        $base = Get-Audit
+        $tree = Set-Candidate $plan (Load repair.json)
+        $candidate = Get-Audit
+        $worse = @(Compare-Audit $base $candidate)
+        if ($worse.Count -or $candidate.downgrades.Count -or $candidate.problems.Count) {
+            throw "BLOCKED: restore or advisory regression.`n$(Format-Findings $worse)`n$($candidate.problems -join "`n")"
+        }
+        $checks = Invoke-Checks
+        if ($checks.errors.Count -or $checks.failedTests.Count -or !$checks.passedTests) {
+            $report = Join-Path $Work 'failed-checks.json'
+            Save failed-checks.json $checks
+            throw "BLOCKED: candidate failed its checks.`n$(Get-Content -LiteralPath $report -Raw)"
         }
         Assert-Restored $plan
         Git diff --exit-code
-        Assert-Tree (Git write-tree)
-        Summary 'PASS: offline harness tests, reproduced bounded candidate, verified package hashes, and .NET 8 Release builds of all nine sample projects. Live authentication: NOT RUN.'
-        Output tree (Git write-tree)
-        Output ready true
+        if ((Git write-tree) -cne $tree) { throw 'The checks changed the candidate.' }
+        Summary "PASS on ${env:RUNNER_OS}: release evidence, advisories ($($base.findings.Count) before, $($candidate.findings.Count) after, none new or worse), $(@(Get-Projects).Count) Release builds and $($checks.passedTests) tests. Live sign-in was not run. Tree ``$tree``."
+        Output "tree_$env:RUNNER_OS" $tree
     }
     prepare {
-        # Clean checkout of the trusted dispatch SHA. No patches, candidate scripts or build artifacts.
+        # Clean checkout of the trusted base. Rebuilds the candidate from its plan; runs no sample or package code.
         Assert-Base
-        $slug = if ($env:GITHUB_REPOSITORY -ceq $Upstream) { 'id4s-sample-maintenance-automation' } else { $env:FORK_APP_SLUG }
-        Assert-App $env:GITHUB_REPOSITORY $slug $env:FORK_APP_SLUG
+        $plan = Load plan.json
+        $repair = Load repair.json
+        $slug = Get-ExpectedApp $env:GITHUB_REPOSITORY $env:FORK_APP_SLUG
         $bot = Get-GitHub "users/$([uri]::EscapeDataString("${slug}[bot]"))"
         if ($bot.login -cne "${slug}[bot]" -or $bot.id -notmatch '^[1-9]\d*$') { throw 'Cannot verify bot identity.' }
-        Assert-Tree (Set-Candidate $plan)
-        Git -c "user.name=$($bot.login)" -c "user.email=$($bot.id)+$($bot.login)@users.noreply.github.com" commit -m 'Update direct sample identity dependencies' -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
-        Assert-Tree (Git rev-parse 'HEAD^{tree}')
-        $head = Git rev-parse HEAD
-        $versions = @($plan.edits | ForEach-Object { "* ``$($_.path)``: ``$($_.id)`` $($_.from) → $($_.to)" }) -join "`n"
-        $links = @($plan.edits.id | Sort-Object -Unique | ForEach-Object {
-            $ev = $plan.evidence[$_]
-            "* ${_}: [listed release]($($ev.registration)), [package]($($ev.package)), [source]($($ev.source))"
-        }) -join "`n"
-        $tests = "pwsh -NoProfile -File build/maintenance/Test-Maintenance.ps1  # passed`n" +
-            (@($Projects | ForEach-Object { "dotnet build $_ --configuration Release --nologo -p:WarningsAsErrors=NU1701  # passed" }) -join "`n")
-        $body = [IO.File]::ReadAllText((Resolve-Path '.github/PULL_REQUEST_TEMPLATE.md')).Replace("`r`n", "`n")
-        $body = $body.Replace('* ...', '* Review source evidence and the exact-head CI results before merging.')
-        $purpose = $body.IndexOf('* Review', [StringComparison]::Ordinal)
-        if ($purpose -lt 0) { throw 'PR template changed; review publisher.' }
-        $body = $body.Insert($purpose, "$versions`n`n")
-        $body = $body.Replace('[ ] Other... Please describe:', '[x] Other: dependency maintenance')
-        $body = $body.Replace('[repo-address]', "https://github.com/$env:GITHUB_REPOSITORY.git").Replace('[repo-name]', ($env:GITHUB_REPOSITORY -split '/')[1]).Replace('[branch-name]', $head).Replace("`nnpm install`n", "`n")
-        $body = $body.Replace("```````n``````", "```````n$tests`n``````")
-        $body += "`n$links`n`nValidated candidate: ``$head``. Breaking behavior requires maintainer review. Functional/live CI pending; no automated approval, merge or repair.`n"
-        [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'maintenance-pr-body.md'), $body)
-    }
-    recheck {
-        if (Check-Publication) { Output publish true }
+        $tree = Set-Candidate $plan $repair
+        if ($tree -cne $env:TREE_LINUX -or $tree -cne $env:TREE_WINDOWS) { throw 'Not the candidate that passed on both platforms.' }
+        $paths = @(Git diff --cached --name-only)
+        if (!(Test-Publishable @(@(Get-Inventory | ForEach-Object { $_.path }) + $paths | Sort-Object -Unique))) { return }
+        $names = @($plan.targets.Keys | Where-Object { $_ -cne 'IdentityModel' } | ForEach-Object { "$($_ -creplace '^IdWeb$', 'Microsoft.Identity.Web') $($plan.targets[$_].version)" }) -join ' and '
+        $title = "Update $names"
+        Git -c "user.name=$($bot.login)" -c "user.email=$($bot.id)+$($bot.login)@users.noreply.github.com" commit -m $title -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+        if ((Git rev-parse 'HEAD^{tree}') -cne $tree) { throw 'Commit does not match the candidate.' }
+        Save title.json $title
+        [IO.File]::WriteAllText((Join-Path $Work 'body.md'), (New-PullRequestBody $plan $repair (Git rev-parse HEAD)))
+        Output publish true
     }
     publish {
-        Assert-App $env:GITHUB_REPOSITORY $env:APP_SLUG $env:FORK_APP_SLUG
-        if ($env:INSTALLATION_ID -notmatch '^[1-9]\d*$' -or
-            !$env:GH_TOKEN -or !$env:READ_TOKEN) { throw 'Expected verified repository-scoped App installation and separate read token.' }
-        Assert-Tree (Git rev-parse 'HEAD^{tree}')
-        if (!(Check-Publication)) { return }
-        $remote = "https://github.com/$env:GITHUB_REPOSITORY.git"
-        Git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push "--force-with-lease=refs/heads/${branch}:" $remote "HEAD:refs/heads/$branch"
-        # GitHub has no atomic push+PR operation. A race here leaves a disposable branch, not a stale PR.
-        $remoteHead = Get-GitHub "repos/$env:GITHUB_REPOSITORY/git/ref/heads/$branch"
-        if ($remoteHead.object.sha -cne (Git rev-parse HEAD)) { throw 'Unexpected pushed branch tip; inspect manually.' }
-        if (!(Check-Publication)) { Summary "Branch pushed without PR: $branch"; return }
-        $request = [ordered]@{
-            title = 'Update direct sample identity dependencies'; head = $branch; base = $env:GITHUB_REF_NAME; draft = $true
-            body = [IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP 'maintenance-pr-body.md'))
-        }
+        if ($env:APP_SLUG -cne (Get-ExpectedApp $env:GITHUB_REPOSITORY $env:FORK_APP_SLUG) -or $env:INSTALLATION_ID -notmatch '^[1-9]\d*$' -or !$env:GH_TOKEN) { throw 'Unexpected publisher App.' }
+        $head = Git rev-parse HEAD
+        $paths = @(@(Get-Inventory | ForEach-Object { $_.path }) + @(Git diff --name-only 'HEAD^' HEAD) | Sort-Object -Unique)
+        if (!(Test-Publishable $paths)) { return }
+        Assert-Base -Committed
+        $branch = "maintenance/dependencies-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+        Git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push "--force-with-lease=refs/heads/${branch}:" "https://github.com/$env:GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"
+        $request = [ordered]@{ title = (Load title.json); head = $branch; base = $env:GITHUB_REF_NAME; body = [IO.File]::ReadAllText((Join-Path $Work 'body.md')) }
         $pr = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/pulls" `
             -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' } `
             -ContentType 'application/json' -MaximumRedirection 0 -TimeoutSec 30 -Body (ConvertTo-Compact $request)
-        if ($pr.head.sha -cne (Git rev-parse HEAD) -or $pr.head.repo.full_name -cne $env:GITHUB_REPOSITORY -or
-            $pr.base.repo.full_name -cne $env:GITHUB_REPOSITORY -or $pr.user.login -cne "$env:APP_SLUG[bot]") {
-            throw 'Unexpected published PR metadata; manual inspection required.'
-        }
-        Summary "Published $($pr.html_url) at ``$($pr.head.sha)`` with verified App installation $env:INSTALLATION_ID."
+        if ($pr.head.sha -cne $head -or $pr.head.repo.full_name -cne $env:GITHUB_REPOSITORY -or
+            $pr.base.repo.full_name -cne $env:GITHUB_REPOSITORY -or $pr.user.login -cne "$env:APP_SLUG[bot]") { throw "Inspect $($pr.html_url) manually: unexpected metadata." }
+        Summary "Opened $($pr.html_url) at ``$head``. It needs human review; nothing merges it automatically."
     }
 }

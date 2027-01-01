@@ -1,133 +1,96 @@
-name: Sample dependency maintenance
+name: Identity package maintenance
 
 on:
+  schedule:
+    - cron: '23 6 * * 1'
   workflow_dispatch:
-    inputs:
-      fork_test:
-        description: Publish only inside the explicitly authorized test fork
-        required: true
-        type: boolean
-        default: false
 
 permissions: {}
 concurrency:
-  group: sample-dependency-maintenance
+  group: identity-package-maintenance
   cancel-in-progress: false
 defaults:
   run:
     shell: pwsh
-env:
-  FORK_OPT_IN: ${{ vars.MAINTENANCE_FORK_TEST_ENABLED }}
 
 jobs:
-  plan:
+  detect:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      ((github.repository == 'Azure-Samples/active-directory-dotnetcore-daemon-v2' &&
-        !github.event.repository.fork && !inputs.fork_test) ||
-       (github.repository == 'hossnrabbit/active-directory-dotnetcore-daemon-v2' &&
-        github.event.repository.fork && inputs.fork_test && vars.MAINTENANCE_FORK_TEST_ENABLED == 'true'))
+      contains(fromJSON('["Azure-Samples/active-directory-dotnetcore-daemon-v2", "hossnrabbit/active-directory-dotnetcore-daemon-v2"]'), github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      state: ${{ steps.plan.outputs.state }}
-      plan: ${{ steps.plan.outputs.plan }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - id: plan
-        env:
-          READ_TOKEN: ${{ github.token }}
-        run: ./build/maintenance/Run.ps1 plan
-
-  candidate:
-    needs: plan
-    if: needs.plan.outputs.state == 'ready'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      tree: ${{ steps.make.outputs.tree }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - id: make
-        env:
-          PLAN_JSON: ${{ needs.plan.outputs.plan }}
-        run: ./build/maintenance/Run.ps1 candidate
-
-  validate:
-    needs: [plan, candidate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      pull-requests: read
-    env:
-      PLAN_JSON: ${{ needs.plan.outputs.plan }}
-      CANDIDATE_TREE: ${{ needs.candidate.outputs.tree }}
-    outputs:
-      ready: ${{ steps.build.outputs.ready }}
-      tree: ${{ steps.build.outputs.tree }}
+      state: ${{ steps.detect.outputs.state }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - run: ./build/maintenance/Test-Maintenance.ps1
-      - id: verify
+      - id: detect
         env:
           READ_TOKEN: ${{ github.token }}
-        run: ./build/maintenance/Run.ps1 validate
-      - if: steps.verify.outputs.build == 'true'
-        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
-        with:
-          dotnet-version: 8.0.x
-      - id: build
-        if: steps.verify.outputs.build == 'true'
-        run: ./build/maintenance/Run.ps1 build
+        run: ./build/maintenance/Run.ps1 detect
+
+  latest:
+    needs: detect
+    if: needs.detect.outputs.state == 'ready'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-attempt.yml
+    with:
+      label: latest
+      skip: 0
+
+  # One earlier verified release, still newer than what the samples use.
+  earlier:
+    needs: latest
+    if: needs.latest.outputs.passed != 'true'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-attempt.yml
+    with:
+      label: earlier
+      skip: 1
 
   publish:
-    needs: [plan, validate]
-    if: >-
-      needs.validate.outputs.ready == 'true' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      ((github.repository == 'Azure-Samples/active-directory-dotnetcore-daemon-v2' &&
-        !github.event.repository.fork && !inputs.fork_test) ||
-       (github.repository == 'hossnrabbit/active-directory-dotnetcore-daemon-v2' &&
-        github.event.repository.fork && inputs.fork_test && vars.MAINTENANCE_FORK_TEST_ENABLED == 'true'))
-    environment: ${{ github.event.repository.fork && 'maintenance-fork-publisher' || 'maintenance-publisher' }}
+    needs: [latest, earlier]
+    if: ${{ !cancelled() && (needs.latest.outputs.passed == 'true' || needs.earlier.outputs.passed == 'true') }}
+    environment: maintenance-publisher
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
     env:
-      PLAN_JSON: ${{ needs.plan.outputs.plan }}
-      CANDIDATE_TREE: ${{ needs.validate.outputs.tree }}
-      FORK_APP_SLUG: ${{ vars.MAINTENANCE_FORK_APP_SLUG }}
+      FORK_APP_SLUG: ${{ vars.FORK_MAINTENANCE_APP_SLUG }}
+      TREE_LINUX: ${{ needs.latest.outputs.passed == 'true' && needs.latest.outputs.linux || needs.earlier.outputs.linux }}
+      TREE_WINDOWS: ${{ needs.latest.outputs.passed == 'true' && needs.latest.outputs.windows || needs.earlier.outputs.windows }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - env:
-          READ_TOKEN: ${{ github.token }}
-        run: ./build/maintenance/Run.ps1 prepare
-      - id: guard
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-${{ needs.latest.outputs.passed == 'true' && 'latest' || 'earlier' }}
+          path: ${{ runner.temp }}/maintenance
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.latest.outputs.passed == 'true' && needs.latest.outputs.repair || needs.earlier.outputs.repair }}
+          path: ${{ runner.temp }}/maintenance
+      - id: prepare
         env:
           READ_TOKEN: ${{ github.token }}
-        run: ./build/maintenance/Run.ps1 recheck
+        run: ./build/maintenance/Run.ps1 prepare
       - id: app
-        if: steps.guard.outputs.publish == 'True'
+        if: steps.prepare.outputs.publish == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
@@ -136,10 +99,19 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
-      - if: steps.guard.outputs.publish == 'True'
+      - if: steps.prepare.outputs.publish == 'true'
         env:
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           INSTALLATION_ID: ${{ steps.app.outputs.installation-id }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
           READ_TOKEN: ${{ github.token }}
         run: ./build/maintenance/Run.ps1 publish
+
+  # Rejected attempts do not fail on their own, because an earlier release may still pass.
+  result:
+    needs: [detect, latest, earlier, publish]
+    if: ${{ always() && needs.detect.outputs.state == 'ready' && needs.publish.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: throw 'No verified update was published. See the summaries of the attempts.'

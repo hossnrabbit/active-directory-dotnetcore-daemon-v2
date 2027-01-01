@@ -71,7 +71,7 @@ To provide a recommendation, visit the following [User Voice page](https://feedb
 
 ## Contributing
 
-See [Sample CI and dependency maintenance](./docs/maintenance-harness.md) for scenario coverage, offline checks, and protected live validation.
+See [Sample CI and dependency maintenance](./docs/maintenance-harness.md) for scenario coverage, checks, and automated MSAL and Microsoft.Identity.Web updates.
 
 If you'd like to contribute to this sample, see [CONTRIBUTING.MD](https://github.com/Azure-Samples/active-directory-dotnetcore-daemon-v2/blob/master/CONTRIBUTING.md).
 

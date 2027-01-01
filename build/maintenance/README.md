@@ -1,62 +1,33 @@
-# Dependency updater operations
+# Identity package maintenance
 
-Run `pwsh -NoProfile -File build/maintenance/Test-Maintenance.ps1` from the repository root.
-The tests use in-memory NuGet/GitHub fixtures and a disposable local clone under this directory.
-They do not restore dependencies, read tokens, publish, or authenticate to a tenant.
+Keeps the MSAL (`Microsoft.Identity.Client*`) and Microsoft.Identity.Web packages that the samples already use on the latest stable release. It never adds a library from either family.
 
-Dispatch **Sample dependency maintenance** at a reviewed commit on the repository's current
-default branch. Four separate hosted jobs run:
+## How a run works
 
-1. **Plan** (read only). Inventory literal direct references in the nine catalogued chapter
-   projects. Check the official NuGet flat-container index, listed stable release, embedded
-   nuspec, actual compatible library assets, SHA-512 of the package, and the nuspec's exact
-   commit in the approved source repository. SourceLink, Graph and other transitive/tool
-   packages are not additional direct identity pins. `Microsoft.Identity.Web.Future` is local
-   source; its actual IdWeb and Wilson PackageReferences *are* included. If any local reference
-   is ahead of the latest verified stable release, the entire plan is **BLOCKED** for review, not
-   marked current or downgraded. No updates or an open PR touching any selected manifest
-   (including renamed files) skips publication; missing/incomplete evidence fails the run.
-2. **Candidate** (no write authority). Change only the selected literal package versions.
-   The job returns a Git tree ID, not executable output, a patch, branch or PR. There are no
-   committed lockfiles today; introducing lockfiles, central package management or changing
-   the runtime/catalog requires reviewing the updater first. Runtime migration, code repair
-   and test changes are deliberately **not** authorized by this updater.
-3. **Validate** (fresh checkout). Re-fetch the plan/evidence, reject drift, reproduce the
-   candidate, check reverse edits byte-for-byte, check the exact staged paths and tree ID,
-   build all nine projects with the .NET 8 SDK in Release, reject fallback framework restore,
-   and match resolved direct package hashes to the verified archives. Failure stops here.
-   Offline harness checks/builds do not establish live sign-in; functional/approved live CI
-   run independently on the generated PR.
-4. **Publish** (fresh trusted base, no build/AI). Reconstruct only the allowed edits,
-   compare the validated Git tree, and prepare a local commit. Recheck default branch/SHA
-   and open PR files before minting the App token and immediately before push and PR creation.
-   Only create a new branch and same-repository draft PR; never overwrite a ref, approve,
-   merge or repair. A race after pushing can leave a disposable branch with no PR; inspect
-   the run before manually deleting it. GitHub has no atomic cross-operation base/PR lock.
-   App-authored PRs trigger normal PR CI; the workflow grants no Actions write permission.
+1. **Detect.** Find the direct references in the sample projects and the newest release of each family. Stop if everything is current or an open pull request already changes one of those projects.
+2. **Plan.** An AI planner proposes versions from the verified releases. The first proposal changes identity packages only. If NuGet then reports a new advisory or a version conflict, the planner may also raise the dependency NuGet named, to the first fixed version in the same major.
+3. **Diagnose.** A job without AI or publishing access builds and tests the base and the candidate, and records new failures, new warnings and the API differences between the package versions.
+4. **Repair.** Only when something broke or new warnings appeared, an AI planner finds the cause and a separate AI implementer writes the source edits. The result is diagnosed again, and one further repair attempt is allowed.
+5. **Validate.** Linux and Windows jobs rebuild the candidate from the base and check release evidence, advisories, all sample builds, the tests and the restored package hashes.
+6. **Fall back.** If the latest release does not pass, the same steps run once more for the release before it, provided that is still an upgrade.
+7. **Publish.** A separate job recreates the candidate, requires the same Git tree as both validation jobs, and opens the pull request with the GitHub App. It runs no AI and no sample or package code.
 
-## Required owner configuration (external; not performed by these scripts)
+A rejected attempt is shown in the run summary. The run fails if no candidate passes.
 
-* Protect the default branch and the `maintenance-publisher` environment with trusted-branch
-  restrictions and required reviewers. In **Azure-Samples/active-directory-dotnetcore-daemon-v2**
-  verify the `id4s-sample-maintenance-automation` App installation for this repository:
-  metadata read, contents write and pull requests write. No workflows, checks or administration
-  write permission. Configure environment variable `MAINTENANCE_APP_CLIENT_ID` and environment
-  secret `MAINTENANCE_APP_PRIVATE_KEY` through approved owner-managed secret storage. Do not
-  make the secret a general repository or organization secret. Dispatch with `fork_test=false`.
-* The sole test fork is **hossnrabbit/active-directory-dotnetcore-daemon-v2**. Protect its
-  reviewed default branch and `maintenance-fork-publisher` environment separately. Create/use
-  a different fork-only App identity and installation restricted to the test repo; verify it
-  has no upstream installation. Set its environment variable `MAINTENANCE_FORK_APP_SLUG` to
-  its reviewed App slug, and the same client-ID/key variable **names** to that fork-only
-  App's own values. A second key for the upstream App is **not** isolated. Set repository
-  variable `MAINTENANCE_FORK_TEST_ENABLED=true` **and** dispatch with `fork_test=true`.
-  The token and remote target are restricted to the current repository. Remove the opt-in
-  when testing ends. If isolated credentials/installation or environment controls are
-  unavailable, publication is **BLOCKED**; there is no PAT or Actions-token fallback.
-* Verify the installed App's slug and installation ID in a real approved run; check the
-  resulting PR author, repository pair and exact head. Tabletop/offline tests do not verify
-  an installation, upstream/fork permissions, remote CI delivery or live lab behavior.
+## What is enforced
 
-Reference design inspected: [maintenance harness](https://github.com/Azure-Samples/active-directory-aspnetcore-webapp-openidconnect-v2/blob/6d7240ee0aebf52c260a26e65c6d212d643468f1/docs/maintenance-harness.md)
-and [publisher](https://github.com/Azure-Samples/active-directory-aspnetcore-webapp-openidconnect-v2/blob/6d7240ee0aebf52c260a26e65c6d212d643468f1/.github/workflows/maintenance-update.yml).
+| Area | Rule |
+|---|---|
+| Releases | Listed on NuGet.org, stable, built from a commit in the official repository, usable on `net8.0`, with a published GitHub release. One version still waiting for its GitHub release is passed over. |
+| Companions | `Microsoft.IdentityModel.*` references may be aligned during an update but never start one. |
+| Advisories | NuGet audit of direct and transitive packages for every sample project, compared with the exact base. New or worse findings block, and so does missing advisory data. |
+| AI access | Agents can only read a prepared directory. They have no shell, network tools or write access. |
+| AI edits | Exact replacements in existing sample `.cs` files. Tests, projects, workflows and this tooling are out of reach. Suppressions, disabled validation and removed authorization are rejected. |
+| Unsupported | Lockfiles, central package management, and conditional or variable versions stop the run until the updater supports them. |
+
+## Setup
+
+- **AI.** The jobs use Copilot CLI with the job token and `copilot-requests: write`. The repository's owner must allow Copilot CLI requests from Actions.
+- **Publisher.** Install the GitHub App on this repository only, with Contents and Pull requests write access. In the `maintenance-publisher` environment, limited to the default branch, add the secret `MAINTENANCE_APP_PRIVATE_KEY` and the variable `MAINTENANCE_APP_CLIENT_ID`. Upstream must use `id4s-sample-maintenance-automation`; the test fork names its own App in `FORK_MAINTENANCE_APP_SLUG`.
+
+Run the offline checks with `pwsh -NoProfile -File build/maintenance/Test-Maintenance.ps1`.
