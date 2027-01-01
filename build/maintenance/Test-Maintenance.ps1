@@ -69,12 +69,12 @@ Case 'package evidence needs matching listing, source commit, assets and release
         $zip.Dispose()
         , $stream.ToArray()
     }
-    function Get-GitHub { @{ sha = $commit } }
-    function Get-GitHubRelease { $release }
-    $id = 'Microsoft.Identity.Web'; $repo = $Families.IdWeb.repo; $tfm = 'net8.0'; $commit = 'a' * 40; $listed = $true; $release = @{ html_url = 'r' }
+    function Get-GitHub { @{ sha = $knownCommit } }
+    function Get-GitHubRelease { $published }
+    $id = 'Microsoft.Identity.Web'; $repo = $Families.IdWeb.repo; $tfm = 'net8.0'; $knownCommit = 'a' * 40; $listed = $true; $published = @{ html_url = 'r' }
     Check ((Get-PackageEvidence $id 4.10.0).sha512.Length -eq 88) 'Missing hash.'
-    $release = $null; Rejects { Get-PackageEvidence $id 4.10.0 } 'No published GitHub release'
-    $commit = 'b' * 40; Rejects { Get-PackageEvidence $id 4.10.0 } 'Source commit unavailable'
+    $published = $null; Rejects { Get-PackageEvidence $id 4.10.0 } 'No published GitHub release'
+    $knownCommit = 'b' * 40; Rejects { Get-PackageEvidence $id 4.10.0 } 'Source commit unavailable'
     $tfm = 'net10.0'; Rejects { Get-PackageEvidence $id 4.10.0 } 'no net8.0-compatible assets'
     $repo = 'example/other'; Rejects { Get-PackageEvidence $id 4.10.0 } 'Unverified package source'
     $listed = $false; Rejects { Get-PackageEvidence $id 4.10.0 } 'not a listed stable release'
@@ -214,9 +214,13 @@ Case 'the same plan gives the same tree, and the restored packages must match it
             $key = "$($plan.updates[0].id)/90.0.0"
             $assets = Get-AssetsPath $plan.updates[0].path
             $null = New-Item -ItemType Directory -Force (Split-Path $assets)
-            ConvertTo-Compact @{ targets = @{ 'net8.0' = @{ $key = @{} } }; libraries = @{ $key = @{ sha512 = 'good' } } } | Set-Content $assets
+            ConvertTo-Compact @{ targets = @{ 'net8.0' = @{ $key = @{} } }; libraries = @{ $key = @{ path = 'obj' } }; packageFolders = @{ "$fixture" = @{} } } | Set-Content $assets
+            $null = New-Item -ItemType Directory -Force (Join-Path $fixture 'obj')
+            $package = Join-Path $fixture 'obj' "$($plan.updates[0].id).90.0.0.nupkg".ToLowerInvariant()
+            [IO.File]::WriteAllText($package, 'package')
+            $plan.evidence[$key].sha512 = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($package)))
             Assert-Restored $plan
-            $plan.evidence[$key].sha512 = 'other'
+            [IO.File]::WriteAllText($package, 'changed')
             Rejects { Assert-Restored $plan } 'differs from the verified release'
         } finally { Pop-Location }
     } finally { if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Force -Recurse } }

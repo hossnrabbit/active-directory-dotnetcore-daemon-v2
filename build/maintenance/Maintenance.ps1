@@ -382,8 +382,12 @@ function Assert-Restored($Plan) {
     foreach ($c in @(Get-Changes $Plan)) {
         $assets = Read-Json (Get-AssetsPath $c.path)
         $key = "$($c.id)/$($c.to)"
-        if (!$assets['targets']['net8.0'].Contains($key) -or $assets['libraries'][$key]['sha512'] -cne $Plan.evidence[$key].sha512) {
-            throw "Resolved package differs from the verified release: $($c.path) $key."
+        if (!$assets['targets']['net8.0'].Contains($key)) { throw "Not resolved: $($c.path) $key." }
+        # The hash NuGet records leaves out the signature, so hash the restored package itself.
+        $file = "$($c.id).$($c.to).nupkg".ToLowerInvariant()
+        $package = @($assets['packageFolders'].Keys | ForEach-Object { [IO.Path]::Combine($_, $assets['libraries'][$key]['path'], $file) } | Where-Object { Test-Path -LiteralPath $_ })
+        if ($package.Count -ne 1 -or [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($package[0]))) -cne $Plan.evidence[$key].sha512) {
+            throw "Restored package differs from the verified release: $($c.path) $key."
         }
     }
 }
