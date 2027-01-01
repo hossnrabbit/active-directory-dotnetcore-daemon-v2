@@ -49,8 +49,8 @@ jobs:
 
   # One earlier verified release, still newer than what the samples use.
   earlier:
-    needs: latest
-    if: needs.latest.outputs.passed != 'true'
+    needs: [detect, latest]
+    if: ${{ !cancelled() && needs.detect.outputs.state == 'ready' && needs.latest.outputs.passed != 'true' }}
     permissions:
       contents: read
       copilot-requests: write

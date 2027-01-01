@@ -433,7 +433,7 @@ function New-PullRequestBody($Plan, $Repair, $Head) {
     $check = @('* The package changes and the reasons below. AI proposed them; the checks are independent of it.')
     $check += if ($sources.Count) { @('* Source changes written by AI:') + @($sources | ForEach-Object { "  * ``$_``" }) } else { '* No source change was needed.' }
     $check += '* Sign-in against a live tenant. The automation does not run it.'
-    $other = @("Advisory findings in the samples: $($Plan.advisories.base) before, $($Plan.advisories.candidate) after, none new or worse.",
+    $other = @("Advisory findings in the samples, restored on Linux: $($Plan.advisories.base) before, $($Plan.advisories.candidate) after, none new or worse.",
         'Every sample built in Release and the existing tests passed on Linux and Windows before this PR was opened.', '') + $evidence +
         @('', 'AI planner:', '```text', (Format-AiText $Plan.reason), '```')
     if ($Repair.reason) { $other += @('', 'AI repair planner:', '```text', (Format-AiText $Repair.reason), '```') }

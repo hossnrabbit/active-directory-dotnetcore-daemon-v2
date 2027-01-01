@@ -146,7 +146,7 @@ Case 'project edits change only the planned references' {
 Case 'AI source edits stay exact, in sample code, and keep protections' {
     $path = Get-Sources | Where-Object { [IO.File]::ReadAllText((Resolve-Path $_)) -cmatch '\[Authorize' } | Select-Object -First 1
     $text = [IO.File]::ReadAllText((Resolve-Path $path))
-    $line = ($text -split "`n" | Where-Object { $_ -cmatch '^\s*public class ' })[0]
+    $line = $text -split "`n" | Where-Object { $_ -cmatch '^\s*public class ' } | Select-Object -First 1
     $try = { param($p, $before, $after) Get-EditedSources @{ edits = @(@{ path = $p; before = $before; after = $after }) } }
     Check ((& $try $path $line "// note`n$line")[$path] -ceq $text.Replace($line, "// note`n$line")) 'Valid edit rejected.'
     Rejects { & $try $ref.path 'net8.0' 'net9.0' } 'Only existing sample sources'

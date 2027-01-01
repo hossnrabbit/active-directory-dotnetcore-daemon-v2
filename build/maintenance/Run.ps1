@@ -122,6 +122,7 @@ switch ($Mode) {
         if ($worse.Count -or $candidate.downgrades.Count -or $candidate.problems.Count) {
             throw "BLOCKED: restore or advisory regression.`n$(Format-Findings $worse)`n$($candidate.problems -join "`n")"
         }
+        if ($candidate.findings.Count) { Summary "Findings the base already has:`n``````text`n$(Format-Findings $candidate.findings)`n``````" }
         $checks = Invoke-Checks
         if ($checks.errors.Count -or $checks.failedTests.Count -or !$checks.passedTests) {
             $report = Join-Path $Work 'failed-checks.json'
