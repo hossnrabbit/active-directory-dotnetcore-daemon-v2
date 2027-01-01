@@ -1,0 +1,122 @@
+name: Maintenance attempt
+# Plans one set of versions, lets AI repair source breaks, and validates the result independently.
+on:
+  workflow_call:
+    inputs:
+      label:
+        type: string
+        required: true
+      skip:
+        description: Number of verified releases to step back from the latest
+        type: number
+        required: true
+    outputs:
+      passed:
+        value: ${{ jobs.validate.outputs.Linux != '' && jobs.validate.outputs.Linux == jobs.validate.outputs.Windows }}
+      linux:
+        value: ${{ jobs.validate.outputs.Linux }}
+      windows:
+        value: ${{ jobs.validate.outputs.Windows }}
+      repair:
+        value: ${{ jobs.validate.outputs.repair }}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      copilot-requests: write
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 8.0.x
+      # Restores packages to read NuGet's audit, but never builds or runs them next to the AI token.
+      - id: plan
+        continue-on-error: true
+        env:
+          READ_TOKEN: ${{ github.token }}
+          SKIP: ${{ inputs.skip }}
+        run: ./build/maintenance/Run.ps1 plan
+      - if: steps.plan.outputs.ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-${{ inputs.label }}
+          path: ${{ runner.temp }}/maintenance/plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+  proposal:
+    needs: plan
+    if: needs.plan.outputs.ready == 'true'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-repair.yml
+    with:
+      label: ${{ inputs.label }}
+      round: 1
+
+  # The single repair attempt. It starts by checking the first proposal.
+  retry:
+    needs: proposal
+    if: needs.proposal.outputs.needed == 'true'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-repair.yml
+    with:
+      label: ${{ inputs.label }}
+      round: 2
+
+  validate:
+    needs: [proposal, retry]
+    if: ${{ !cancelled() && needs.proposal.result == 'success' && needs.retry.result != 'failure' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      REPAIR: repair-${{ inputs.label }}-${{ needs.retry.result == 'success' && '2' || '1' }}
+    outputs:
+      Linux: ${{ steps.validate.outputs.tree_Linux }}
+      Windows: ${{ steps.validate.outputs.tree_Windows }}
+      repair: ${{ steps.name.outputs.repair }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-${{ inputs.label }}
+          path: ${{ runner.temp }}/maintenance
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ env.REPAIR }}
+          path: ${{ runner.temp }}/maintenance
+      - id: name
+        run: Add-Content $env:GITHUB_OUTPUT "repair=$env:REPAIR"
+      - id: validate
+        continue-on-error: true
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: ./build/maintenance/Run.ps1 validate
